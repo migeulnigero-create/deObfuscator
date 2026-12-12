@@ -31,11 +31,17 @@
 
   function parseLuauNumber(raw) {
     const clean = raw.replace(/_/g, '');
-    if (/^0[xX][0-9a-fA-F]+$/.test(clean)) return parseInt(clean.slice(2), 16);
-    if (/^0[bB][01]+$/.test(clean)) return parseInt(clean.slice(2), 2);
-    if (/^\d+$/.test(clean)) {
-      const n = Number(clean);
+    if (/^0[xX][0-9a-fA-F]+$/.test(clean)) {
+      const n = parseInt(clean.slice(2), 16);
       return Number.isSafeInteger(n) ? n : null;
+    }
+    if (/^0[bB][01]+$/.test(clean)) {
+      const n = parseInt(clean.slice(2), 2);
+      return Number.isSafeInteger(n) ? n : null;
+    }
+    if (/^(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(clean)) {
+      const n = Number(clean);
+      return Number.isFinite(n) ? n : null;
     }
     return null;
   }
@@ -192,7 +198,7 @@
             if (expectNum) {
               if (tk.type !== 'number') { valid = false; break; }
               const n = parseLuauNumber(tk.value);
-              if (n === null || n < 0 || n > 255) { valid = false; break; }
+              if (n === null || !Number.isInteger(n) || n < 0 || n > 255) { valid = false; break; }
               const rep = safeAsciiRepresentation(n, '"');
               if (rep === null) { valid = false; break; }
               chars.push(rep);
@@ -233,9 +239,6 @@
 
   /**
    * PASS 3 (Güvenli): Parantezsiz String Çağrılarını Normalleştirme
-   * game:GetService'Players' -> game:GetService('Players')
-   * str:find'%.' -> str:find('%.')
-   * Lua/Luau sözdiziminde %100 anlamsal olarak özdeştir.
    */
   function passNormalizeStringCalls(tokens, stats) {
     let count = 0;
@@ -246,7 +249,6 @@
       if (tok.type === 'string' && (tok.subtype === 'single' || tok.subtype === 'double')) {
         const pIdx = prevSigIdx(tokens, i);
         const prev = pIdx !== -1 ? tokens[pIdx] : null;
-        // Önceki anlamlı token bir tanımlayıcı, `)` veya `]` ise bu bir parantezsiz çağrıdır: fn "arg"
         if (
           prev &&
           (prev.type === 'identifier' ||
@@ -451,13 +453,254 @@
   }
 
   /**
-   * PASS 8 (İsteğe Bağlı): Kanıtlanabilir Güvenli Sabit İfade Katlama
+   * PASS 8 (Güvenli): Tam Lua Öncelikli Sabit Aritmetik & Mantık İfade Katlama
+   *
+   * Örnekler:
+   *   -907816 - (-907845)        -> 29
+   *   1615920703 % 10845105      -> 28   (Lua tabanlı modulo: a - floor(a/b)*b)
+   *   906428 + -906412           -> 16
+   *   -659367 + 659371           -> 4
+   *   ("a" .. "b")               -> "ab"
+   *   (not false)                -> true
+   *
+   * GÜVENLİK GARANTİSİ:
+   *  - Yalnızca sol ve sağ sınırları güvenli olan (operatör önceliğini asla bozmayan)
+   *    saf sabit ifadeleri değerlendirir.
+   *  - `x - 10 + 5` veya `10 + 5 * x` gibi değişkenle komşu ifadelere ASLA dokunmaz!
+   *  - Tam Lua/Luau operatör önceliği (`^` > tekli `-` > `* / // %` > `+ -`) ve
+   *    Lua modulo (`a - Math.floor(a / b) * b`) kurallarını uygular.
    */
+  const ARITH_OPS = new Set(['+', '-', '*', '/', '//', '%', '^']);
+
+  const SAFE_LEFT_BOUNDARY = new Set([
+    '=', ',', ';', '(', '[', '{',
+    'return', 'then', 'else', 'elseif', 'do', 'until',
+    'and', 'or', '==', '~=', '<', '<=', '>', '>=',
+    '+=', '-=', '*=', '/=', '//=', '%=', '^=', '..'
+  ]);
+
+  const SAFE_RIGHT_BOUNDARY = new Set([
+    ',', ';', ')', ']', '}',
+    'end', 'then', 'else', 'elseif', 'do', 'until',
+    'and', 'or', '==', '~=', '<', '<=', '>', '>=', '..',
+    'local', 'if', 'for', 'while', 'repeat', 'return', 'break', 'function'
+  ]);
+
+  function evaluateLuaConstArith(exprTokens) {
+    let pos = 0;
+    let opCount = 0;
+
+    function peek() { return pos < exprTokens.length ? exprTokens[pos] : null; }
+    function consume() { return exprTokens[pos++]; }
+
+    function parseAddSub() {
+      let left = parseMulDiv();
+      if (left === null) return null;
+      while (peek() && (peek().value === '+' || peek().value === '-')) {
+        const op = consume().value;
+        const right = parseMulDiv();
+        if (right === null) return null;
+        opCount++;
+        left = op === '+' ? (left + right) : (left - right);
+        if (!Number.isFinite(left)) return null;
+      }
+      return left;
+    }
+
+    function parseMulDiv() {
+      let left = parseUnary();
+      if (left === null) return null;
+      while (peek() && (peek().value === '*' || peek().value === '/' || peek().value === '//' || peek().value === '%')) {
+        const op = consume().value;
+        const right = parseUnary();
+        if (right === null) return null;
+        opCount++;
+        if (op === '*') {
+          left = left * right;
+        } else if (op === '/') {
+          if (right === 0) return null;
+          left = left / right;
+        } else if (op === '//') {
+          if (right === 0) return null;
+          left = Math.floor(left / right);
+        } else if (op === '%') {
+          if (right === 0) return null;
+          // Exact Lua modulo: a - math.floor(a / b) * b
+          left = left - Math.floor(left / right) * right;
+        }
+        if (!Number.isFinite(left)) return null;
+      }
+      return left;
+    }
+
+    function parseUnary() {
+      if (peek() && peek().value === '-') {
+        consume();
+        const val = parseUnary();
+        if (val === null) return null;
+        return -val;
+      }
+      return parsePower();
+    }
+
+    function parsePower() {
+      const base = parsePrimary();
+      if (base === null) return null;
+      if (peek() && peek().value === '^') {
+        consume();
+        const exp = parseUnary();
+        if (exp === null) return null;
+        opCount++;
+        const res = Math.pow(base, exp);
+        if (!Number.isFinite(res)) return null;
+        return res;
+      }
+      return base;
+    }
+
+    function parsePrimary() {
+      const t = peek();
+      if (!t) return null;
+      if (t.type === 'number') {
+        consume();
+        return parseLuauNumber(t.value);
+      }
+      if (t.type === 'operator' && t.value === '(') {
+        consume();
+        const val = parseAddSub();
+        if (val === null) return null;
+        const close = peek();
+        if (!close || close.value !== ')') return null;
+        consume();
+        return val;
+      }
+      return null;
+    }
+
+    const result = parseAddSub();
+    if (result === null || pos !== exprTokens.length) return null;
+    if (opCount === 0) return null; // Tek başına `42` veya `-5` ise dokunma
+    if (!Number.isSafeInteger(result)) return null; // Kayan nokta hassasiyet kaybını önle
+    return result;
+  }
+
+  function numberToTokens(val, line, col) {
+    if (val < 0) {
+      return [
+        { type: 'operator', value: '-', line, col },
+        { type: 'number', subtype: 'decimal', value: String(-val), line, col }
+      ];
+    }
+    return [{ type: 'number', subtype: 'decimal', value: String(val), line, col }];
+  }
+
   function passFoldConstants(tokens, stats) {
     let totalFolded = 0;
     let current = tokens;
 
-    for (let round = 0; round < 4; round++) {
+    // Aşama 1: Tam Lua sabit aritmetik ifadelerini güvenli sınırlar içinde katla
+    {
+      const sig = [];
+      for (let i = 0; i < current.length; i++) {
+        if (Lexer.isSignificant(current[i])) sig.push(i);
+      }
+
+      const skip = new Set();
+      const replaceList = new Map();
+
+      let s = 0;
+      while (s < sig.length) {
+        const t = current[sig[s]];
+        const canStart =
+          t.type === 'number' ||
+          (t.type === 'operator' && (t.value === '-' || t.value === '('));
+
+        if (!canStart) { s++; continue; }
+
+        // Sol sınır güvenli mi?
+        const prevTok = s > 0 ? current[sig[s - 1]] : null;
+        const leftOk = !prevTok || SAFE_LEFT_BOUNDARY.has(prevTok.value);
+        if (!leftOk) { s++; continue; }
+
+        // Aritmetik ifade boyunca ilerle (parantez dengesini izle)
+        let e = s;
+        let parenBal = 0;
+        let lastBalancedEnd = -1;
+
+        while (e < sig.length) {
+          const te = current[sig[e]];
+          if (te.type === 'number') {
+            if (parenBal === 0) lastBalancedEnd = e;
+            e++;
+            continue;
+          }
+          if (te.type === 'operator' && ARITH_OPS.has(te.value)) {
+            e++;
+            continue;
+          }
+          if (te.type === 'operator' && te.value === '(') {
+            parenBal++;
+            e++;
+            continue;
+          }
+          if (te.type === 'operator' && te.value === ')') {
+            if (parenBal === 0) break; // Dış parantezin kapanışı — span burada biter
+            parenBal--;
+            if (parenBal === 0) lastBalancedEnd = e;
+            e++;
+            continue;
+          }
+          break;
+        }
+
+        if (lastBalancedEnd > s) {
+          // Sağ sınır güvenli mi?
+          const nextTok = lastBalancedEnd + 1 < sig.length ? current[sig[lastBalancedEnd + 1]] : null;
+          const rightOk =
+            !nextTok ||
+            SAFE_RIGHT_BOUNDARY.has(nextTok.value) ||
+            nextTok.type === 'identifier';
+
+          // Arada yorum varsa atla (yorum kaybetmeyelim)
+          let hasComment = false;
+          for (let k = sig[s]; k <= sig[lastBalancedEnd]; k++) {
+            if (current[k].type === 'comment') { hasComment = true; break; }
+          }
+
+          if (rightOk && !hasComment) {
+            const slice = [];
+            for (let idx = s; idx <= lastBalancedEnd; idx++) slice.push(current[sig[idx]]);
+            const evaluated = evaluateLuaConstArith(slice);
+            if (evaluated !== null) {
+              const startOrig = sig[s];
+              const endOrig = sig[lastBalancedEnd];
+              replaceList.set(startOrig, numberToTokens(evaluated, t.line, t.col));
+              for (let k = startOrig + 1; k <= endOrig; k++) skip.add(k);
+              totalFolded++;
+              s = lastBalancedEnd + 1;
+              continue;
+            }
+          }
+        }
+        s++;
+      }
+
+      if (replaceList.size > 0) {
+        const nextTokens = [];
+        for (let i = 0; i < current.length; i++) {
+          if (replaceList.has(i)) {
+            const rep = replaceList.get(i);
+            for (let r = 0; r < rep.length; r++) nextTokens.push(rep[r]);
+          } else if (!skip.has(i)) {
+            nextTokens.push(current[i]);
+          }
+        }
+        current = nextTokens;
+      }
+    }
+
+    // Aşama 2: Parantezli string birleştirme ("a" .. "b") ve (not true/false) katlama
+    for (let round = 0; round < 3; round++) {
       let roundCount = 0;
       const sig = [];
       for (let i = 0; i < current.length; i++) {
@@ -472,72 +715,42 @@
         const t0 = current[i0];
 
         if (t0.type === 'operator' && t0.value === '(' && s + 4 < sig.length) {
-          const i1 = sig[s + 1];
-          const i2 = sig[s + 2];
-          const i3 = sig[s + 3];
-          const i4 = sig[s + 4];
-          const t1 = current[i1];
-          const t2 = current[i2];
-          const t3 = current[i3];
-          const t4 = current[i4];
-
-          if (t4.type === 'operator' && t4.value === ')') {
-            if (t1.type === 'number' && t3.type === 'number' && t2.type === 'operator') {
-              const a = parseLuauNumber(t1.value);
-              const b = parseLuauNumber(t3.value);
-              if (a !== null && b !== null) {
-                let res = null;
-                if (t2.value === '+') res = a + b;
-                else if (t2.value === '-') res = a - b;
-                else if (t2.value === '*') res = a * b;
-                else if (t2.value === '//' && b !== 0) res = Math.floor(a / b);
-                if (res !== null && Number.isSafeInteger(res)) {
-                  replace.set(i0, { type: 'number', subtype: 'decimal', value: String(res), line: t0.line, col: t0.col });
-                  for (let k = i0 + 1; k <= i4; k++) skip.add(k);
-                  roundCount++;
-                  s += 4;
-                  continue;
-                }
-              }
-            }
-
-            if (
-              t1.type === 'string' && (t1.subtype === 'double' || t1.subtype === 'single') &&
-              t3.type === 'string' && (t3.subtype === 'double' || t3.subtype === 'single') &&
-              t2.type === 'operator' && t2.value === '..' &&
-              t1.value[0] === t3.value[0]
-            ) {
-              const q = t1.value[0];
-              replace.set(i0, {
-                type: 'string',
-                subtype: t1.subtype,
-                value: q + t1.value.slice(1, -1) + t3.value.slice(1, -1) + q,
-                line: t0.line,
-                col: t0.col
-              });
-              for (let k = i0 + 1; k <= i4; k++) skip.add(k);
-              roundCount++;
-              s += 4;
-              continue;
-            }
+          const t1 = current[sig[s + 1]];
+          const t2 = current[sig[s + 2]];
+          const t3 = current[sig[s + 3]];
+          const t4 = current[sig[s + 4]];
+          if (
+            t4.value === ')' &&
+            t1.type === 'string' && (t1.subtype === 'double' || t1.subtype === 'single') &&
+            t3.type === 'string' && (t3.subtype === 'double' || t3.subtype === 'single') &&
+            t2.value === '..' && t1.value[0] === t3.value[0]
+          ) {
+            const q = t1.value[0];
+            replace.set(i0, {
+              type: 'string',
+              subtype: t1.subtype,
+              value: q + t1.value.slice(1, -1) + t3.value.slice(1, -1) + q,
+              line: t0.line,
+              col: t0.col
+            });
+            for (let k = i0 + 1; k <= sig[s + 4]; k++) skip.add(k);
+            roundCount++;
+            s += 4;
+            continue;
           }
         }
 
         if (t0.type === 'operator' && t0.value === '(' && s + 3 < sig.length) {
-          const i1 = sig[s + 1];
-          const i2 = sig[s + 2];
-          const i3 = sig[s + 3];
-          const t1 = current[i1];
-          const t2 = current[i2];
-          const t3 = current[i3];
+          const t1 = current[sig[s + 1]];
+          const t2 = current[sig[s + 2]];
+          const t3 = current[sig[s + 3]];
           if (
             t1.type === 'keyword' && t1.value === 'not' &&
             t2.type === 'keyword' && (t2.value === 'true' || t2.value === 'false') &&
-            t3.type === 'operator' && t3.value === ')'
+            t3.value === ')'
           ) {
-            const val = t2.value === 'true' ? 'false' : 'true';
-            replace.set(i0, { type: 'keyword', value: val, line: t0.line, col: t0.col });
-            for (let k = i0 + 1; k <= i3; k++) skip.add(k);
+            replace.set(i0, { type: 'keyword', value: t2.value === 'true' ? 'false' : 'true', line: t0.line, col: t0.col });
+            for (let k = i0 + 1; k <= sig[s + 3]; k++) skip.add(k);
             roundCount++;
             s += 3;
             continue;
@@ -766,7 +979,7 @@
       simplifyIndex: true,
       removeRedundantSemicolons: true,
       commentsMode: 'keep',
-      foldConstants: false,
+      foldConstants: true,
       renameObfuscatedLocals: false
     }, options || {});
 
@@ -802,13 +1015,10 @@
   const api = {
     runPasses,
     decodeSafeStringEscapes,
+    evaluateLuaConstArith,
     isObfuscatedName
   };
 
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = api;
-  }
-  if (root) {
-    root.LuauPasses = api;
-  }
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (root) root.LuauPasses = api;
 })(typeof window !== 'undefined' ? window : globalThis);
