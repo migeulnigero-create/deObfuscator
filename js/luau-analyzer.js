@@ -1,6 +1,6 @@
 /**
  * Luau Studio — Statik Analiz, Gizleme Tespiti, Bütünlük Doğrulayıcı,
- * Kod Haritası (Outline), Blok Ağacı (AST-benzeri), String/API Çıkarıcı, Diff ve Renklendirici
+ * Maui/Wax Bundle Modül Gezgini, Kod Haritası, Blok Ağacı, String/API Çıkarıcı, Diff ve Renklendirici
  */
 (function (root) {
   'use strict';
@@ -27,7 +27,7 @@
 
   const EXPR_IF_PREV = new Set([
     '=', '(', '[', '{', ',', 'return', 'and', 'or', 'not',
-    'then', 'else', 'elseif', '+', '-', '*', '/', '//', '%', '^', '..',
+    '+', '-', '*', '/', '//', '%', '^', '..',
     '==', '~=', '<', '<=', '>', '>=',
     '+=', '-=', '*=', '/=', '//=', '%=', '^=', '..=', '::', 'until'
   ]);
@@ -64,11 +64,12 @@
           else if (t.value === '}') braces--;
         } else if (t.type === 'keyword') {
           if (t.value === 'if') {
-            if (prev && EXPR_IF_PREV.has(prev.value)) {
-              activeIfExpr++;
-            } else {
-              blockOpen++;
-            }
+            const isExpr = prev && (
+              EXPR_IF_PREV.has(prev.value) ||
+              (activeIfExpr > 0 && (prev.value === 'then' || prev.value === 'else'))
+            );
+            if (isExpr) activeIfExpr++;
+            else blockOpen++;
           } else if (t.value === 'else' && activeIfExpr > 0) {
             activeIfExpr--;
           } else if (t.value === 'function' || t.value === 'do') {
@@ -110,7 +111,168 @@
   }
 
   /**
-   * 2. BLOK AĞACI (CONTROL-FLOW / SCOPE TREE) OLUŞTURUCU
+   * 2. MAUI / WAX / DARKLUA BUNDLE MODÜL ÇÖZÜCÜ
+   * `{ 1, 'ModuleScript', { 'MainModule' }, { ... } }` ağaç yapısını ve
+   * karşılık gelen `function() local ..., ... = b(N) ... end` modül gövdelerini otomatik çıkarır!
+   */
+  function detectBundleModules(sigOut) {
+    const idMeta = new Map(); // id -> { id, className, name, path }
+    const modules = [];
+
+    // Adım A: Sanal modül ağacını tara: `{ <number>, '<ClassName>', { '<Name>' }, ... }`
+    function parseNodeAt(idx, parentPath) {
+      // idx: '{' token indeksi
+      if (!sigOut[idx] || sigOut[idx].value !== '{') return -1;
+      const tId = sigOut[idx + 1];
+      const tC1 = sigOut[idx + 2];
+      const tCls = sigOut[idx + 3];
+      const tC2 = sigOut[idx + 4];
+      const tOpenProps = sigOut[idx + 5];
+      const tName = sigOut[idx + 6];
+
+      if (
+        !tId || tId.type !== 'number' ||
+        !tC1 || tC1.value !== ',' ||
+        !tCls || tCls.type !== 'string' ||
+        !tC2 || tC2.value !== ',' ||
+        !tOpenProps || tOpenProps.value !== '{' ||
+        !tName || tName.type !== 'string'
+      ) {
+        return -1;
+      }
+
+      const cls = tCls.value.slice(1, -1);
+      if (cls !== 'ModuleScript' && cls !== 'Folder' && cls !== 'LocalScript' && cls !== 'Script') {
+        return -1;
+      }
+
+      const id = parseInt(tId.value, 10);
+      const name = tName.value.slice(1, -1);
+      const fullPath = parentPath ? (parentPath + '/' + name) : name;
+      idMeta.set(id, { id, className: cls, name, path: fullPath });
+
+      // Props tablosunun kapanışını bul
+      let k = idx + 5;
+      let d = 0;
+      while (k < sigOut.length) {
+        if (sigOut[k].value === '{') d++;
+        else if (sigOut[k].value === '}') {
+          d--;
+          if (d === 0) { k++; break; }
+        }
+        k++;
+      }
+
+      // Çocuk dizisi varsa (, { { ... }, { ... } }) özyinelemeli tara
+      if (sigOut[k] && sigOut[k].value === ',' && sigOut[k + 1] && sigOut[k + 1].value === '{') {
+        let c = k + 2;
+        while (c < sigOut.length && sigOut[c].value !== '}') {
+          if (sigOut[c].value === '{') {
+            const afterChild = parseNodeAt(c, fullPath);
+            if (afterChild > c) {
+              c = afterChild;
+              if (sigOut[c] && sigOut[c].value === ',') c++;
+              continue;
+            }
+          }
+          c++;
+        }
+        k = c + 1;
+      }
+
+      // Bu düğümün kapanış `}` token'ını atla
+      while (k < sigOut.length && sigOut[k].value !== '}') k++;
+      return k + 1;
+    }
+
+    for (let i = 0; i < Math.min(sigOut.length, 2000); i++) {
+      if (
+        sigOut[i].value === '{' &&
+        sigOut[i + 1] && sigOut[i + 1].type === 'number' &&
+        sigOut[i + 3] && sigOut[i + 3].type === 'string' &&
+        (sigOut[i + 3].value === "'ModuleScript'" || sigOut[i + 3].value === '"ModuleScript"' ||
+         sigOut[i + 3].value === "'Folder'" || sigOut[i + 3].value === '"Folder"')
+      ) {
+        parseNodeAt(i, '');
+        if (idMeta.size > 0) break;
+      }
+    }
+
+    if (idMeta.size === 0) return { isBundle: false, modules: [] };
+
+    // Adım B: Her modül fonksiyonunun başlangıç ve bitiş satırını bul (`function() local ... = b(N) ... end`)
+    // `function` -> içinde ilk 15 token içinde `ident ( <number> )` çağrısı varsa ve o sayı idMeta'daysa eşleştir!
+    const fnEnds = new Map();
+    const stack = [];
+    let activeIfExpr = 0;
+
+    for (let i = 0; i < sigOut.length; i++) {
+      const t = sigOut[i];
+      const prev = i > 0 ? sigOut[i - 1] : null;
+      if (t.type === 'keyword') {
+        if (t.value === 'if') {
+          const isExpr = prev && (
+            EXPR_IF_PREV.has(prev.value) ||
+            (activeIfExpr > 0 && (prev.value === 'then' || prev.value === 'else'))
+          );
+          if (isExpr) activeIfExpr++;
+          else stack.push({ kind: 'if', startIdx: i });
+        } else if (t.value === 'else' && activeIfExpr > 0) {
+          activeIfExpr--;
+        } else if (t.value === 'function' || t.value === 'do' || t.value === 'repeat') {
+          stack.push({ kind: t.value, startIdx: i });
+        } else if (t.value === 'end' || t.value === 'until') {
+          if (stack.length > 0) {
+            const top = stack.pop();
+            if (top.kind === 'function') fnEnds.set(top.startIdx, t.line);
+          }
+        }
+      }
+    }
+
+    const seenIds = new Set();
+    for (let i = 0; i < sigOut.length; i++) {
+      if (sigOut[i].type === 'keyword' && sigOut[i].value === 'function') {
+        // İlk 24 anlamlı token içinde `= <ident>(<num>)` ara
+        for (let k = i + 1; k < Math.min(sigOut.length - 3, i + 28); k++) {
+          if (
+            sigOut[k].value === '=' &&
+            sigOut[k + 1] && sigOut[k + 1].type === 'identifier' &&
+            sigOut[k + 2] && sigOut[k + 2].value === '(' &&
+            sigOut[k + 3] && sigOut[k + 3].type === 'number' &&
+            sigOut[k + 4] && sigOut[k + 4].value === ')'
+          ) {
+            const modId = parseInt(sigOut[k + 3].value, 10);
+            if (idMeta.has(modId) && !seenIds.has(modId)) {
+              seenIds.add(modId);
+              const meta = idMeta.get(modId);
+              modules.push({
+                id: modId,
+                name: meta.name,
+                path: meta.path,
+                className: meta.className,
+                startLine: sigOut[i].line,
+                endLine: fnEnds.get(i) || sigOut[i].line
+              });
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    modules.sort((a, b) => a.startLine - b.startLine);
+
+    return {
+      isBundle: modules.length > 0,
+      bundlerType: 'Maui / Wax Roblox Modül Paketi',
+      totalEntries: idMeta.size,
+      modules
+    };
+  }
+
+  /**
+   * 3. BLOK AĞACI OLUŞTURUCU
    */
   function buildBlockTree(sigTokens) {
     const rootNode = { kind: 'root', label: 'Dosya Kökü (Chunk)', line: 1, endLine: null, depth: 0, children: [] };
@@ -124,7 +286,11 @@
 
       if (t.type === 'keyword') {
         if (t.value === 'if') {
-          if (prev && EXPR_IF_PREV.has(prev.value)) {
+          const isExpr = prev && (
+            EXPR_IF_PREV.has(prev.value) ||
+            (activeIfExpr > 0 && (prev.value === 'then' || prev.value === 'else'))
+          );
+          if (isExpr) {
             activeIfExpr++;
           } else {
             const node = { kind: 'if', label: 'if ... then', line: t.line, endLine: null, depth: stack.length, children: [] };
@@ -156,7 +322,6 @@
           stack[stack.length - 1].children.push(node);
           stack.push(node);
         } else if (t.value === 'do') {
-          // Eğer üst blok for/while ise onun `do`'su; değilse bağımsız `do ... end`
           const top = stack[stack.length - 1];
           if (!(top && (top.kind === 'for' || top.kind === 'while') && !top._sawDo)) {
             const node = { kind: 'do', label: 'do ... end', line: t.line, endLine: null, depth: stack.length, children: [] };
@@ -187,7 +352,7 @@
   }
 
   /**
-   * 3. KAPSAMLI STATİK ANALİZ VE GİZLEME (OBFUSCATION) TESPİTİ
+   * 4. KAPSAMLI STATİK ANALİZ VE GİZLEME TESPİTİ
    */
   function analyzeCode(inputCode, outputCode, passStats) {
     const inLex = Lexer.tokenize(inputCode);
@@ -200,6 +365,7 @@
     const sigOut = outLex.tokens.filter(Lexer.isSignificant);
 
     let obfuscatedIdentCount = 0;
+    let shortIdentCount = 0;
     let totalIdentCount = 0;
     let escapedStringCount = 0;
     let hexOrBinNumCount = 0;
@@ -215,6 +381,7 @@
       if (t.type === 'identifier') {
         totalIdentCount++;
         if (Passes.isObfuscatedName(t.value)) obfuscatedIdentCount++;
+        if (t.value.length <= 2) shortIdentCount++;
       } else if (t.type === 'string' && /\\(\d{2,3}|x[0-9a-fA-F]{2})/.test(t.value)) {
         escapedStringCount++;
       } else if (t.type === 'number' && (t.subtype === 'hex' || t.subtype === 'binary')) {
@@ -225,7 +392,7 @@
     const SUSPICIOUS_NAMES = new Set([
       'loadstring', 'getfenv', 'setfenv', 'HttpGet', 'HttpPost',
       'hookfunction', 'hookmetamethod', 'getrawmetatable', 'setrawmetatable',
-      'getgc', 'getrenv', 'getgenv', 'newcclosure', 'islclosure'
+      'getgc', 'getrenv', 'getgenv', 'newcclosure', 'islclosure', 'protectgui'
     ]);
 
     for (let i = 0; i < sigOut.length; i++) {
@@ -305,15 +472,33 @@
       }
     }
 
+    const bundle = detectBundleModules(sigOut);
+
     const signals = [];
     let score = 0;
 
-    if (inLines.length <= 3 && inputCode.length > 300) {
+    if (bundle.isBundle) {
+      score += 22;
+      signals.push({
+        level: 'medium',
+        title: `Paketlenmiş Modül Arşivi (${bundle.bundlerType})`,
+        detail: `${bundle.modules.length} adet gömülü ModuleScript tek dosyaya sıkıştırılmış — "Modül Gezgini" sekmesinden ayrı ayrı incelenebilir.`
+      });
+    }
+
+    if (inLines.length <= 20 && inputCode.length > 5000) {
+      score += 32;
+      signals.push({
+        level: 'high',
+        title: 'Ağır Tek Satır Sıkıştırma (Minified Bundle)',
+        detail: `${inputCode.length.toLocaleString('tr-TR')} karakter yalnızca ${inLines.length} satıra sıkıştırılmış (en uzun satır: ${maxInputLineLen.toLocaleString('tr-TR')} karakter).`
+      });
+    } else if (inLines.length <= 3 && inputCode.length > 300) {
       score += 30;
       signals.push({
         level: 'high',
         title: 'Tek Satır Sıkıştırma (Minified / Packed)',
-        detail: `${inputCode.length} karakter yalnızca ${inLines.length} satıra sıkıştırılmış (en uzun satır: ${maxInputLineLen} karakter).`
+        detail: `${inputCode.length} karakter yalnızca ${inLines.length} satıra sıkıştırılmış.`
       });
     } else if (maxInputLineLen > 400) {
       score += 18;
@@ -321,6 +506,16 @@
         level: 'medium',
         title: 'Aşırı Uzun Satır Tespit Edildi',
         detail: `En uzun satır ${maxInputLineLen} karakter uzunluğunda.`
+      });
+    }
+
+    const shortRatio = totalIdentCount > 0 ? Math.round((shortIdentCount / totalIdentCount) * 100) : 0;
+    if (shortRatio >= 35 && totalIdentCount > 100) {
+      score += 18;
+      signals.push({
+        level: 'medium',
+        title: 'Değişken İsimleri Küçültülmüş (Mangled)',
+        detail: `Tanımlayıcıların %${shortRatio} kadarı 1-2 harfli (a, b, c, aa...) küçültülmüş isimlerden oluşuyor.`
       });
     }
 
@@ -362,7 +557,7 @@
     }
 
     if (suspiciousCalls.size > 0) {
-      score += Math.min(20, suspiciousCalls.size * 8);
+      score += Math.min(20, suspiciousCalls.size * 6);
       signals.push({
         level: 'high',
         title: 'Dinamik Çalıştırma / Ortam Çağrıları',
@@ -375,7 +570,7 @@
     let levelLabel = 'Temiz / Standart Kod';
     let levelClass = 'clean';
     if (score >= 60) {
-      levelLabel = 'Yüksek Gizleme / Obfuscation';
+      levelLabel = 'Yüksek Gizleme / Sıkıştırma';
       levelClass = 'high';
     } else if (score >= 25) {
       levelLabel = 'Orta Düzey Gizleme / Sıkıştırma';
@@ -387,6 +582,7 @@
 
     return {
       integrity,
+      bundle,
       obfuscationScore: score,
       levelLabel,
       levelClass,
@@ -413,13 +609,13 @@
   }
 
   /**
-   * 4. SATIR BAZLI FARK (DIFF) HESAPLAYICI
+   * 5. SATIR BAZLI FARK (DIFF) HESAPLAYICI
    */
   function computeLineDiff(oldText, newText) {
     const a = oldText ? oldText.split(/\r?\n/) : [];
     const b = newText ? newText.split(/\r?\n/) : [];
 
-    if (a.length * b.length > 350000) {
+    if (a.length * b.length > 250000) {
       const out = [];
       const maxLen = Math.max(a.length, b.length);
       for (let i = 0; i < maxLen; i++) {
@@ -464,7 +660,7 @@
   }
 
   /**
-   * 5. TOKEN TABANLI LUAU SÖZDİZİMİ RENKLENDİRİCİ
+   * 6. TOKEN TABANLI LUAU SÖZDİZİMİ RENKLENDİRİCİ
    */
   function escapeHtml(str) {
     return str
@@ -521,6 +717,7 @@
 
   const api = {
     verifyIntegrity,
+    detectBundleModules,
     analyzeCode,
     buildBlockTree,
     computeLineDiff,
@@ -528,10 +725,6 @@
     escapeHtml
   };
 
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = api;
-  }
-  if (root) {
-    root.LuauAnalyzer = api;
-  }
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (root) root.LuauAnalyzer = api;
 })(typeof window !== 'undefined' ? window : globalThis);
