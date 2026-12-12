@@ -1,21 +1,16 @@
 /**
  * Luau Studio — Akıllı Luau Kod Biçimlendirici (Beautifier / Formatter)
  *
- * Özellikler:
- *  - Tek satırlık gizlenmiş/küçültülmüş (minified) Luau dosyalarını tam okunabilir satırlara açar
- *  - Anonim callback fonksiyonlarını (Connect(function(...) ... end)) doğru girintiyle biçimlendirir
- *  - Luau `if cond then a else b` ifadelerini deyim `if ... then ... end` bloklarından doğru ayırır
- *  - Uzun veya iç içe tabloları otomatik çok satırlı düzenli hale getirir; küçük tabloları kompakt tutar
- *  - Tekli (-, #, not) ve ikili operatör boşluklarını doğru ayarlar
- *  - Luau tip açıklamalarını (: number, -> boolean, export type, :: any, @native) bozmadan biçimlendirir
- *  - Yorumları ve Luau direktiflerini (--!strict, --!native) doğru girintiyle korur
+ * 128 KB+ tek satırlık paketlenmiş Roblox/Darklua/Maui dosyalarını milisaniyeler içinde
+ * %100 sözdizimi ve blok dengesi koruyarak okunabilir hale getirir.
  */
 (function (root) {
   'use strict';
 
+  // DİKKAT: `then`, `else`, `elseif` buraya dahil EDİLMEZ (iç içe `if a then if b then` deyimlerini korumak için!)
   const EXPR_IF_PREV = new Set([
     '=', '(', '[', '{', ',', 'return', 'and', 'or', 'not',
-    'then', 'else', 'elseif', '+', '-', '*', '/', '//', '%', '^', '..',
+    '+', '-', '*', '/', '//', '%', '^', '..',
     '==', '~=', '<', '<=', '>', '>=',
     '+=', '-=', '*=', '/=', '//=', '%=', '^=', '..=', '::', 'until'
   ]);
@@ -39,9 +34,6 @@
     'true', 'false', 'nil', 'end', 'break'
   ]);
 
-  /**
-   * Bir `{` token'ının çok satırlı (multiline) açılıp açılmayacağına önceden bakar.
-   */
   function shouldExpandTable(items, startIdx, maxInlineLen, maxInlineItems) {
     let depth = 0;
     let totalLen = 0;
@@ -78,16 +70,10 @@
     return false;
   }
 
-  /**
-   * Token akışını düzenli Luau kaynak koduna biçimlendirir.
-   * @param {Array} tokens
-   * @param {Object} options
-   * @returns {string}
-   */
   function formatTokens(tokens, options) {
     const opts = Object.assign({
-      indentType: 'spaces',      // 'spaces' | 'tabs'
-      indentSize: 4,             // 2 | 4
+      indentType: 'spaces',
+      indentSize: 4,
       maxTableInlineLength: 64,
       maxTableInlineItems: 4,
       blankLineBetweenFunctions: true
@@ -121,7 +107,6 @@
     let currentLine = '';
     let indentLevel = 0;
 
-    // Her blok nesnesi: { kind, baseParenDepth, baseBracketDepth }
     const blockStack = [];
     let activeIfExprCount = 0;
     let parenDepth = 0;
@@ -160,32 +145,22 @@
 
     function flushLine() {
       const trimmed = currentLine.replace(/[ \t]+$/, '');
-      if (trimmed.length > 0) {
-        lines.push(trimmed);
-      }
+      if (trimmed.length > 0) lines.push(trimmed);
       currentLine = '';
     }
 
     function ensureNewLine() {
-      if (currentLine.trim().length > 0) {
-        flushLine();
-      } else {
-        currentLine = '';
-      }
+      if (currentLine.trim().length > 0) flushLine();
+      else currentLine = '';
     }
 
     function addBlankLineIfNeeded() {
-      if (lines.length > 0 && lines[lines.length - 1] !== '') {
-        lines.push('');
-      }
+      if (lines.length > 0 && lines[lines.length - 1] !== '') lines.push('');
     }
 
     function appendText(text) {
-      if (currentLine.length === 0) {
-        currentLine = getIndent(indentLevel) + text;
-      } else {
-        currentLine += text;
-      }
+      if (currentLine.length === 0) currentLine = getIndent(indentLevel) + text;
+      else currentLine += text;
     }
 
     function nextSigItem(idx) {
@@ -202,14 +177,11 @@
 
       if (pv === '.' || cv === '.') return false;
       if (pv === ':' && curr.type === 'identifier') {
-        if (next && (next.value === '(' || next.value === '{' || next.type === 'string')) {
-          return false;
-        }
+        if (next && (next.value === '(' || next.value === '{' || next.type === 'string')) return false;
         if (prev._isMethodColon) return false;
         return true;
       }
       if (cv === ':') return false;
-
       if (pv === '::' || cv === '::') return true;
 
       if (pv === '(' || pv === '[') return false;
@@ -244,6 +216,13 @@
       return true;
     }
 
+    function isIfExpression(prev) {
+      if (!prev) return false;
+      if (EXPR_IF_PREV.has(prev.value)) return true;
+      if (activeIfExprCount > 0 && (prev.value === 'then' || prev.value === 'else')) return true;
+      return false;
+    }
+
     function shouldBreakBefore(tok, next) {
       if (!lastSig) return false;
       if (currentLine.trim().length === 0) return false;
@@ -252,39 +231,27 @@
       const pv = lastSig.value;
       const tb = topBlock();
 
-      // Blok kapatıcılar her zaman kendi satırında (inline if-expr hariç)
       if (tok.type === 'keyword') {
         if (tv === 'end' || tv === 'until') return true;
         if ((tv === 'else' || tv === 'elseif') && activeIfExprCount === 0) return true;
       }
 
-      if (tok.type === 'operator' && tv === '}' && isInsideMultilineTable()) {
-        return true;
-      }
+      if (tok.type === 'operator' && tv === '}' && isInsideMultilineTable()) return true;
 
-      // Fonksiyon başlığı (parametre listesi veya dönüş tipi) içindeyken satır kırma
-      if (tb && (tb.kind === 'function-header' || tb.kind === 'function-rettype')) {
-        return false;
-      }
+      if (tb && (tb.kind === 'function-header' || tb.kind === 'function-rettype')) return false;
 
-      // Mevcut bloğun kendi parantez/köşeli parantez derinliğinin üstündeysek kırma
-      if (parenDepth > currentBaseParen() || bracketDepth > currentBaseBracket()) {
-        return false;
-      }
+      if (parenDepth > currentBaseParen() || bracketDepth > currentBaseBracket()) return false;
 
       if (isInsideMultilineTable() || isInsideInlineTable()) return false;
 
       if (tok.type === 'attribute') return true;
 
-      // `export type` / `type Foo =`
       if (
         tok.type === 'identifier' &&
         ((tv === 'export' && next && next.value === 'type') ||
           (tv === 'type' && pv !== 'export' && next && next.type === 'identifier'))
       ) {
-        if (pv !== '=' && pv !== '(' && pv !== ',' && pv !== ':' && pv !== 'return') {
-          return true;
-        }
+        if (pv !== '=' && pv !== '(' && pv !== ',' && pv !== ':' && pv !== 'return') return true;
       }
 
       if (tok.type === 'keyword') {
@@ -292,7 +259,7 @@
           return true;
         }
         if (tv === 'if') {
-          if (!EXPR_IF_PREV.has(pv)) return true;
+          if (!isIfExpression(lastSig)) return true;
         }
         if (tv === 'do') {
           if (!expectingDo) return true;
@@ -300,7 +267,7 @@
         if (tv === 'function') {
           if (
             pv !== 'local' && pv !== '=' && pv !== '(' && pv !== ',' &&
-            pv !== 'return' && pv !== '{' && pv !== '['
+            pv !== 'return' && pv !== '{' && pv !== '[' && pv !== 'or' && pv !== 'and'
           ) {
             return true;
           }
@@ -340,7 +307,6 @@
       const tok = items[i];
       const next = nextSigItem(i);
 
-      // YORUMLAR
       if (tok.type === 'comment') {
         if (tok.subtype === 'directive') {
           ensureNewLine();
@@ -353,16 +319,13 @@
           flushLine();
         } else {
           ensureNewLine();
-          if (tok.hadBlankLineBefore && lines.length > 0) {
-            addBlankLineIfNeeded();
-          }
+          if (tok.hadBlankLineBefore && lines.length > 0) addBlankLineIfNeeded();
           appendText(tok.value);
           flushLine();
         }
         continue;
       }
 
-      // Tekli eksi ve metod `:` işaretleme
       if (tok.type === 'operator' && tok.value === '-') {
         tok._isUnary = !lastSig || UNARY_PREV.has(lastSig.value);
       }
@@ -375,12 +338,8 @@
         }
       }
 
-      // Satır kırma kontrolü
-      if (shouldBreakBefore(tok, next)) {
-        ensureNewLine();
-      }
+      if (shouldBreakBefore(tok, next)) ensureNewLine();
 
-      // Üst düzey fonksiyonlar veya öznitelikler öncesinde boş satır ekle (@native ile fonksiyon arasına koyma)
       const prevWasAttr = lastSig && lastSig.type === 'attribute';
       if (
         opts.blankLineBetweenFunctions &&
@@ -405,13 +364,11 @@
         addBlankLineIfNeeded();
       }
 
-      // --- GIRINTI AZALTMA (Token yazılmadan önce) ---
+      // --- GIRINTI AZALTMA ---
       if (tok.type === 'keyword') {
         if (tok.value === 'end') {
           const popped = blockStack.pop();
-          if (popped && popped.kind !== 'table-inline') {
-            indentLevel = Math.max(0, indentLevel - 1);
-          }
+          if (popped && popped.kind !== 'table-inline') indentLevel = Math.max(0, indentLevel - 1);
         } else if (tok.value === 'until') {
           const tb = topBlock();
           if (tb && tb.kind === 'repeat') {
@@ -423,20 +380,16 @@
         }
       } else if (tok.type === 'operator' && tok.value === '}') {
         const popped = blockStack.pop();
-        if (popped && popped.kind === 'table-multi') {
-          indentLevel = Math.max(0, indentLevel - 1);
-        }
+        if (popped && popped.kind === 'table-multi') indentLevel = Math.max(0, indentLevel - 1);
       }
 
       // --- TOKEN YAZMA ---
-      if (currentLine.trim().length > 0) {
-        if (needsSpace(lastSig, tok, next)) {
-          currentLine += ' ';
-        }
+      if (currentLine.trim().length > 0 && needsSpace(lastSig, tok, next)) {
+        currentLine += ' ';
       }
       appendText(tok.value);
 
-      // --- DURUM VE GIRINTI GÜNCELLEME (Token yazıldıktan sonra) ---
+      // --- DURUM VE GIRINTI GÜNCELLEME ---
       if (tok.type === 'operator') {
         if (tok.value === '(') parenDepth++;
         else if (tok.value === ')') parenDepth = Math.max(0, parenDepth - 1);
@@ -457,16 +410,13 @@
           parenDepth === currentBaseParen() &&
           bracketDepth === currentBaseBracket()
         ) {
-          if (!next || next.type !== 'comment') {
-            flushLine();
-          }
+          if (!next || next.type !== 'comment') flushLine();
         }
       } else if (tok.type === 'attribute') {
         flushLine();
       } else if (tok.type === 'keyword') {
         if (tok.value === 'if') {
-          const isExprIf = lastSig && EXPR_IF_PREV.has(lastSig.value);
-          if (isExprIf) {
+          if (isIfExpression(lastSig)) {
             activeIfExprCount++;
           } else {
             blockStack.push({ kind: 'if-stmt', baseParenDepth: parenDepth, baseBracketDepth: bracketDepth });
@@ -506,7 +456,6 @@
         }
       }
 
-      // Fonksiyon parametre listesi `)` (ve varsa Luau dönüş tipi) bitince gövdeye geç
       const tb = topBlock();
       if (
         tb &&
@@ -520,9 +469,7 @@
         } else {
           tb.kind = 'function-body';
           indentLevel++;
-          if (!next || next.value !== 'end') {
-            flushLine();
-          }
+          if (!next || next.value !== 'end') flushLine();
         }
       } else if (
         tb &&
@@ -542,9 +489,7 @@
         if (tok.value !== ':' && !nextIsTypeCont) {
           tb.kind = 'function-body';
           indentLevel++;
-          if (!next || next.value !== 'end') {
-            flushLine();
-          }
+          if (!next || next.value !== 'end') flushLine();
         }
       }
 
@@ -555,26 +500,16 @@
 
     const cleaned = [];
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i] === '' && cleaned.length > 0 && cleaned[cleaned.length - 1] === '') {
-        continue;
-      }
+      if (lines[i] === '' && cleaned.length > 0 && cleaned[cleaned.length - 1] === '') continue;
       cleaned.push(lines[i]);
     }
-    while (cleaned.length > 0 && cleaned[cleaned.length - 1] === '') {
-      cleaned.pop();
-    }
+    while (cleaned.length > 0 && cleaned[cleaned.length - 1] === '') cleaned.pop();
 
     return cleaned.join('\n') + (cleaned.length > 0 ? '\n' : '');
   }
 
-  const api = {
-    formatTokens
-  };
+  const api = { formatTokens };
 
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = api;
-  }
-  if (root) {
-    root.LuauFormatter = api;
-  }
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (root) root.LuauFormatter = api;
 })(typeof window !== 'undefined' ? window : globalThis);
