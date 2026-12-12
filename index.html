@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Luau Studio — Güvenli Okunabilirlik &amp; Statik Deobfuscator</title>
-  <meta name="description" content="Luau ve Roblox betiklerini kodu bozmadan okunabilir hale getiren, gizleme analizi, blok ağacı ve bütünlük doğrulaması yapan gelişmiş tarayıcı aracı." />
+  <title>Luau Studio — Güvenli Okunabilirlik, Bundle Çözücü &amp; Statik Deobfuscator</title>
+  <meta name="description" content="Luau ve Roblox betiklerini (Maui/Wax paketleri dahil) kodu bozmadan okunabilir hale getiren, modül ayrıştıran ve bütünlük doğrulayan gelişmiş tarayıcı aracı." />
   <link rel="stylesheet" href="css/styles.css" />
 </head>
 <body>
@@ -12,7 +12,7 @@
   <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
     <div class="drop-card">
       <div class="drop-icon">📂</div>
-      <h2>Luau Dosyasını Buraya Bırak</h2>
+      <h2>Luau / Lua Dosyasını Buraya Bırak</h2>
       <p>.luau, .lua veya .txt dosyaları desteklenir — tamamen tarayıcında, çevrimdışı işlenir.</p>
     </div>
   </div>
@@ -20,16 +20,18 @@
   <!-- Üst Çubuk -->
   <header class="topbar">
     <div class="brand">
-      <div class="brand-logo" aria-hidden="true">LU</div>
+      <div class="brand-logo" aria-hidden="true">
+        <span>LU</span>
+      </div>
       <div class="brand-text">
-        <h1>Luau Studio</h1>
-        <span>Güvenli Okunabilirlik &amp; Statik Analiz</span>
+        <h1>Luau Studio <span class="version-pill">v2</span></h1>
+        <span>Güvenli Okunabilirlik · Modül Çözücü · Statik Analiz</span>
       </div>
     </div>
 
     <div class="topbar-actions">
-      <label class="btn btn-secondary file-btn" title="Bilgisayardan .luau veya .lua dosyası yükle">
-        <span>📁 Dosya Yükle</span>
+      <label class="btn btn-upload" title="Bilgisayardan .luau veya .lua dosyası yükle">
+        <span>📂 Dosya Yükle (.lua / .luau)</span>
         <input id="fileInput" type="file" accept=".luau,.lua,.txt" hidden />
       </label>
 
@@ -77,6 +79,14 @@
           <div class="toggle-body">
             <strong>string.char(...) Çöz</strong>
             <small>string.char(72, 105) gibi sabit ASCII çağrılarını okunabilir dizeye çevirir.</small>
+          </div>
+        </label>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="optNormalizeStringCalls" checked />
+          <div class="toggle-body">
+            <strong>String Çağrılarını Parantezle</strong>
+            <small>game:GetService'Players' → game:GetService('Players') yapar.</small>
           </div>
         </label>
 
@@ -188,6 +198,10 @@
           </div>
           <div class="pane-tools">
             <span id="inputStats" class="meta-text">0 satır · 0 karakter</span>
+            <label class="btn-icon" title="Dosya seç">
+              <span>📂 Aç</span>
+              <input id="fileInputInline" type="file" accept=".luau,.lua,.txt" hidden />
+            </label>
             <button id="pasteBtn" class="btn-icon" type="button" title="Panodan yapıştır">📋 Yapıştır</button>
             <button id="clearBtn" class="btn-icon" type="button" title="Temizle">🗑️ Temizle</button>
           </div>
@@ -201,7 +215,7 @@
             autocomplete="off"
             autocorrect="off"
             autocapitalize="off"
-            placeholder="Luau kodunu buraya yapıştır veya bir .luau / .lua dosyasını ekrana sürükleyip bırak..."
+            placeholder="Luau / Lua kodunu buraya yapıştırın veya .luau / .lua dosyanızı ekrana sürükleyip bırakın..."
           ></textarea>
         </div>
       </section>
@@ -211,6 +225,7 @@
         <div class="pane-header tabs-header">
           <div class="tabs" role="tablist">
             <button class="tab active" data-tab="code" role="tab" aria-selected="true">Okunabilir Kod</button>
+            <button class="tab" data-tab="modules" role="tab" aria-selected="false">Modül Gezgini <span id="modulesCount" class="tab-badge">0</span></button>
             <button class="tab" data-tab="report" role="tab" aria-selected="false">Analiz &amp; Rapor</button>
             <button class="tab" data-tab="outline" role="tab" aria-selected="false">Kod Haritası <span id="outlineCount" class="tab-badge">0</span></button>
             <button class="tab" data-tab="tree" role="tab" aria-selected="false">Blok Ağacı</button>
@@ -228,13 +243,24 @@
         <!-- Sekme 1: Okunabilir Kod -->
         <div id="tab-code" class="tab-panel active">
           <div class="code-searchbar">
-            <input id="outputSearch" type="search" placeholder="Çıktı içinde ara... (örn: GetService, WalkSpeed)" />
+            <input id="outputSearch" type="search" placeholder="Çıktı içinde ara... (örn: GetService, MainModule, WalkSpeed)" />
             <span id="searchMatchCount" class="meta-text"></span>
           </div>
           <div id="outputCodeView" class="code-viewer" tabindex="0"></div>
         </div>
 
-        <!-- Sekme 2: Analiz & Gizleme Raporu -->
+        <!-- Sekme 2: Modül Gezgini (Maui / Wax Bundle) -->
+        <div id="tab-modules" class="tab-panel scrollable">
+          <div class="code-searchbar">
+            <input id="moduleFilter" type="search" placeholder="Gömülü modül ara... (örn: Notification, Window, Themes)" />
+            <span id="bundleSummaryBadge" class="meta-text"></span>
+          </div>
+          <div id="modulesContainer" class="list-panel">
+            <div class="empty-state">Maui/Wax paketlenmiş Roblox dosyaları yüklendiğinde tüm gömülü ModuleScript'ler burada listelenir.</div>
+          </div>
+        </div>
+
+        <!-- Sekme 3: Analiz & Gizleme Raporu -->
         <div id="tab-report" class="tab-panel scrollable">
           <div class="code-searchbar" style="justify-content: space-between;">
             <span class="meta-text">Statik analiz, gizleme tespiti ve bütünlük denetimi</span>
@@ -245,21 +271,21 @@
           </div>
         </div>
 
-        <!-- Sekme 3: Kod Haritası (Outline + Değişken Eşleme) -->
+        <!-- Sekme 4: Kod Haritası -->
         <div id="tab-outline" class="tab-panel scrollable">
           <div id="outlineContainer" class="list-panel">
             <div class="empty-state">Henüz fonksiyon veya tip tanımı bulunamadı.</div>
           </div>
         </div>
 
-        <!-- Sekme 4: Blok Ağacı -->
+        <!-- Sekme 5: Blok Ağacı -->
         <div id="tab-tree" class="tab-panel scrollable">
           <div id="treeContainer" class="list-panel">
             <div class="empty-state">Kontrol akışı ve iç içe blok hiyerarşisi burada görünür.</div>
           </div>
         </div>
 
-        <!-- Sekme 5: String & API Listesi -->
+        <!-- Sekme 6: String & API Listesi -->
         <div id="tab-strings" class="tab-panel scrollable">
           <div class="code-searchbar">
             <input id="stringFilter" type="search" placeholder="String veya servis filtrele..." />
@@ -269,7 +295,7 @@
           </div>
         </div>
 
-        <!-- Sekme 6: Diff -->
+        <!-- Sekme 7: Diff -->
         <div id="tab-diff" class="tab-panel scrollable">
           <div id="diffContainer" class="diff-view">
             <div class="empty-state">Orijinal ve okunabilir kod arasındaki farklar burada listelenir.</div>
