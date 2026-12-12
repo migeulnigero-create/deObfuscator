@@ -1,6 +1,6 @@
 /**
- * Luau Studio — Arayüz Kontrolcüsü
- * Tüm işlemler %100 istemci tarafında (tarayıcıda) çalışır.
+ * Luau Studio v2 — Arayüz Kontrolcüsü
+ * Büyük 128 KB+ paketlenmiş dosyalar için optimize edilmiş, %100 tarayıcı içi çalışma.
  */
 (function () {
   'use strict';
@@ -14,6 +14,7 @@
   const el = {
     dropOverlay: document.getElementById('dropOverlay'),
     fileInput: document.getElementById('fileInput'),
+    fileInputInline: document.getElementById('fileInputInline'),
     sampleSelect: document.getElementById('sampleSelect'),
     toggleSidebarBtn: document.getElementById('toggleSidebarBtn'),
     themeToggleBtn: document.getElementById('themeToggleBtn'),
@@ -22,6 +23,7 @@
 
     optDecodeStrings: document.getElementById('optDecodeStrings'),
     optDecodeStringChar: document.getElementById('optDecodeStringChar'),
+    optNormalizeStringCalls: document.getElementById('optNormalizeStringCalls'),
     optNormalizeNumbers: document.getElementById('optNormalizeNumbers'),
     optSimplifyIndex: document.getElementById('optSimplifyIndex'),
     optRemoveSemicolons: document.getElementById('optRemoveSemicolons'),
@@ -47,6 +49,11 @@
     copyBtn: document.getElementById('copyBtn'),
     downloadBtn: document.getElementById('downloadBtn'),
 
+    moduleFilter: document.getElementById('moduleFilter'),
+    bundleSummaryBadge: document.getElementById('bundleSummaryBadge'),
+    modulesContainer: document.getElementById('modulesContainer'),
+    modulesCount: document.getElementById('modulesCount'),
+
     exportReportBtn: document.getElementById('exportReportBtn'),
     reportContainer: document.getElementById('reportContainer'),
     outlineContainer: document.getElementById('outlineContainer'),
@@ -66,6 +73,7 @@
   let state = {
     fileName: 'adsiz.luau',
     formattedCode: '',
+    formattedLines: [],
     analysis: null,
     highlightedLines: []
   };
@@ -77,16 +85,17 @@
     el.toast.textContent = msg;
     el.toast.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.toast.classList.add('hidden'), 2400);
+    toastTimer = setTimeout(() => el.toast.classList.add('hidden'), 2600);
   }
 
   function updateInputGutter() {
     const val = el.inputCode.value;
     const lines = val ? val.split(/\r?\n/).length : 1;
+    const cap = Math.min(lines, 15000);
     let nums = '';
-    for (let i = 1; i <= lines; i++) nums += i + '\n';
+    for (let i = 1; i <= cap; i++) nums += i + '\n';
     el.inputGutter.textContent = nums;
-    el.inputStats.textContent = `${lines} satır · ${val.length.toLocaleString('tr-TR')} karakter`;
+    el.inputStats.textContent = `${lines.toLocaleString('tr-TR')} satır · ${val.length.toLocaleString('tr-TR')} karakter`;
   }
 
   function getOptions() {
@@ -96,6 +105,7 @@
       passOpts: {
         decodeStrings: el.optDecodeStrings.checked,
         decodeStringChar: el.optDecodeStringChar.checked,
+        normalizeStringCalls: el.optNormalizeStringCalls.checked,
         normalizeNumbers: el.optNormalizeNumbers.checked,
         simplifyIndex: el.optSimplifyIndex.checked,
         removeRedundantSemicolons: el.optRemoveSemicolons.checked,
@@ -113,22 +123,38 @@
     };
   }
 
+  function downloadBlob(content, filename, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
   function processCode() {
     const src = el.inputCode.value;
     updateInputGutter();
 
     if (!src.trim()) {
       state.formattedCode = '';
+      state.formattedLines = [];
       state.analysis = null;
       state.highlightedLines = [];
       el.outputCodeView.innerHTML = '<div class="empty-state">Okunabilir çıktı burada görünecek.</div>';
+      el.modulesContainer.innerHTML = '<div class="empty-state">Maui/Wax paketlenmiş Roblox dosyaları yüklendiğinde tüm gömülü ModuleScript\'ler burada listelenir.</div>';
       el.reportContainer.innerHTML = '<div class="empty-state">Kod işlendiğinde detaylı gizleme ve bütünlük raporu burada görünür.</div>';
       el.outlineContainer.innerHTML = '<div class="empty-state">Henüz fonksiyon veya tip tanımı bulunamadı.</div>';
       el.treeContainer.innerHTML = '<div class="empty-state">Kontrol akışı ve iç içe blok hiyerarşisi burada görünür.</div>';
       el.stringsContainer.innerHTML = '<div class="empty-state">Henüz dize sabiti bulunamadı.</div>';
       el.diffContainer.innerHTML = '<div class="empty-state">Orijinal ve okunabilir kod arasındaki farklar burada listelenir.</div>';
+      el.modulesCount.textContent = '0';
       el.outlineCount.textContent = '0';
       el.stringsCount.textContent = '0';
+      el.bundleSummaryBadge.textContent = '';
       el.integrityBadge.className = 'status-pill status-idle';
       el.integrityBadge.textContent = '⏳ Hazır';
       el.statusSummary.textContent = 'Bir Luau dosyası yükleyin veya örnek seçin.';
@@ -146,10 +172,12 @@
     const elapsed = (performance.now() - t0).toFixed(1);
 
     state.formattedCode = formatted;
+    state.formattedLines = formatted.split('\n');
     state.analysis = analysis;
     state.highlightedLines = Analyzer.highlightLuauToLines(formatted);
 
     renderOutputCode();
+    renderModules(analysis);
     renderReport(analysis);
     renderOutline(analysis);
     renderBlockTree(analysis.blockTree);
@@ -164,28 +192,28 @@
       el.integrityBadge.textContent = '⚠️ Bütünlük Uyarısı';
     }
 
+    const bundleInfo = analysis.bundle.isBundle ? ` · ${analysis.bundle.modules.length} modül` : '';
     el.statusSummary.textContent =
-      `${analysis.metrics.inputLines} satır → ${analysis.metrics.outputLines} satır · ` +
-      `${analysis.metrics.tokenCount} token · Gizleme Skoru: ${analysis.obfuscationScore}/100`;
+      `${analysis.metrics.inputLines} satır → ${analysis.metrics.outputLines.toLocaleString('tr-TR')} satır${bundleInfo} · ` +
+      `Gizleme Skoru: ${analysis.obfuscationScore}/100`;
     el.perfMetric.textContent = `${elapsed} ms`;
   }
 
   function renderOutputCode() {
     const query = el.outputSearch.value.trim().toLowerCase();
-    const rawLines = state.formattedCode.split('\n');
+    const rawLines = state.formattedLines;
     let matchCount = 0;
 
-    const htmlParts = [];
+    const htmlParts = new Array(state.highlightedLines.length);
     for (let i = 0; i < state.highlightedLines.length; i++) {
       const lineNo = i + 1;
       const isHit = query && rawLines[i] && rawLines[i].toLowerCase().includes(query);
       if (isHit) matchCount++;
-      htmlParts.push(
+      htmlParts[i] =
         `<div class="code-line${isHit ? ' search-hit' : ''}" data-line="${lineNo}">` +
           `<span class="line-num">${lineNo}</span>` +
           `<span class="line-content">${state.highlightedLines[i] || ' '}</span>` +
-        `</div>`
-      );
+        `</div>`;
     }
 
     el.outputCodeView.innerHTML = htmlParts.join('');
@@ -198,8 +226,67 @@
     if (row) {
       row.scrollIntoView({ behavior: 'smooth', block: 'center' });
       row.classList.add('highlight-flash');
-      setTimeout(() => row.classList.remove('highlight-flash'), 1600);
+      setTimeout(() => row.classList.remove('highlight-flash'), 1800);
     }
+  }
+
+  function renderModules(a) {
+    const esc = Analyzer.escapeHtml;
+    const mods = a.bundle && a.bundle.isBundle ? a.bundle.modules : [];
+    el.modulesCount.textContent = String(mods.length);
+
+    if (mods.length === 0) {
+      el.bundleSummaryBadge.textContent = '';
+      el.modulesContainer.innerHTML =
+        '<div class="empty-state">Bu dosyada Maui/Wax tarzı gömülü modül arşivi tespit edilmedi. Tekil Luau dosyalarında "Kod Haritası" sekmesini kullanabilirsiniz.</div>';
+      return;
+    }
+
+    el.bundleSummaryBadge.textContent = `${a.bundle.bundlerType} · ${mods.length} modül`;
+    const q = el.moduleFilter.value.trim().toLowerCase();
+    const filtered = mods.filter((m) => !q || m.path.toLowerCase().includes(q));
+
+    if (filtered.length === 0) {
+      el.modulesContainer.innerHTML = '<div class="empty-state">Filtreyle eşleşen modül bulunamadı.</div>';
+      return;
+    }
+
+    el.modulesContainer.innerHTML = filtered.map((m) => {
+      const lineCount = Math.max(1, m.endLine - m.startLine + 1);
+      return `
+        <div class="list-item" data-jump="${m.startLine}">
+          <div class="list-item-main">
+            <span class="kind-tag">#${m.id}</span>
+            <span class="list-item-name" title="${esc(m.path)}">${esc(m.path)}</span>
+          </div>
+          <div class="list-item-actions">
+            <span class="meta-text">Satır ${m.startLine}–${m.endLine} (${lineCount} satır)</span>
+            <button class="btn-icon" type="button" data-dl-mod="${m.id}" title="Bu modülü ayrı .luau dosyası olarak indir">⬇️ İndir</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    el.modulesContainer.querySelectorAll('[data-jump]').forEach((node) => {
+      node.addEventListener('click', (e) => {
+        if (e.target.closest('[data-dl-mod]')) return;
+        jumpToOutputLine(parseInt(node.dataset.jump, 10));
+      });
+    });
+
+    el.modulesContainer.querySelectorAll('[data-dl-mod]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = parseInt(btn.dataset.dlMod, 10);
+        const mod = mods.find((m) => m.id === id);
+        if (!mod) return;
+        const header = `-- Modül #${mod.id}: ${mod.path} (${mod.className})\n-- Satır aralığı: ${mod.startLine}–${mod.endLine}\n\n`;
+        const body = state.formattedLines.slice(mod.startLine - 1, mod.endLine).join('\n') + '\n';
+        const safeName = mod.path.replace(/[^A-Za-z0-9_.-]+/g, '_') + '.luau';
+        downloadBlob(header + body, safeName, 'text/plain;charset=utf-8');
+        showToast(`"${safeName}" modülü indirildi.`);
+      });
+    });
   }
 
   function renderReport(a) {
@@ -207,7 +294,7 @@
     const ps = a.passStats;
 
     const integrityHtml = a.integrity.ok
-      ? `<div class="chip safe">✅ Tüm bloklar (end/until), parantezler ve Luau direktifleri %100 korundu.</div>`
+      ? `<div class="chip safe">✅ Tüm bloklar (${a.integrity.balance.blockOpen} açılan / ${a.integrity.balance.blockClose} kapanan), parantezler ve direktifler %100 korundu.</div>`
       : `<div class="chip danger">⚠️ ${a.integrity.issues.map(esc).join(' · ')}</div>`;
 
     const signalsHtml = a.signals.length > 0
@@ -253,6 +340,7 @@
         <div class="kpi-row">
           <div class="kpi-box"><div class="kpi-val">${ps.stringsDecoded || 0}</div><div class="kpi-lbl">Escape Çözülen</div></div>
           <div class="kpi-box"><div class="kpi-val">${ps.stringCharDecoded || 0}</div><div class="kpi-lbl">string.char Çözülen</div></div>
+          <div class="kpi-box"><div class="kpi-val">${ps.stringCallsNormalized || 0}</div><div class="kpi-lbl">Parantezlenen Çağrı</div></div>
           <div class="kpi-box"><div class="kpi-val">${ps.numbersNormalized || 0}</div><div class="kpi-lbl">Normalleşen Sayı</div></div>
           <div class="kpi-box"><div class="kpi-val">${ps.indexesSimplified || 0}</div><div class="kpi-lbl">Sadeleşen İndeks</div></div>
           <div class="kpi-box"><div class="kpi-val">${ps.semicolonsRemoved || 0}</div><div class="kpi-lbl">Temizlenen ;</div></div>
@@ -287,7 +375,7 @@
     if (a.outline.length === 0) {
       html += '<div class="empty-state">Fonksiyon veya Luau tip tanımı bulunamadı.</div>';
     } else {
-      html += a.outline.map((item) => {
+      html += a.outline.slice(0, 600).map((item) => {
         const isType = item.kind.includes('type');
         const tagText =
           item.kind === 'local-function' ? 'local fn' :
@@ -333,8 +421,10 @@
     }
 
     const rows = [];
+    const maxNodes = 600;
     function walk(node, depth) {
-      const pad = Math.min(depth, 8) * 18;
+      if (rows.length >= maxNodes) return;
+      const pad = Math.min(depth, 8) * 16;
       const range = node.endLine ? `Satır ${node.line}–${node.endLine}` : `Satır ${node.line}`;
       rows.push(`
         <div class="list-item" data-jump="${node.line}" style="margin-left:${pad}px;">
@@ -345,13 +435,12 @@
           <span class="meta-text">${range}</span>
         </div>
       `);
-      for (let i = 0; i < node.children.length; i++) {
-        walk(node.children[i], depth + 1);
-      }
+      for (let i = 0; i < node.children.length; i++) walk(node.children[i], depth + 1);
     }
 
-    for (let i = 0; i < rootNode.children.length; i++) {
-      walk(rootNode.children[i], 0);
+    for (let i = 0; i < rootNode.children.length; i++) walk(rootNode.children[i], 0);
+    if (rows.length >= maxNodes) {
+      rows.push(`<div class="empty-state">Performans için ilk ${maxNodes} blok düğümü gösteriliyor.</div>`);
     }
 
     el.treeContainer.innerHTML = rows.join('');
@@ -382,7 +471,7 @@
     if (filtered.length === 0) {
       html += '<div class="empty-state">Eşleşen dize sabiti bulunamadı.</div>';
     } else {
-      html += `<div class="section-title" style="margin:10px 4px 6px;">Dize Sabitleri (${filtered.length})</div>`;
+      html += `<div class="section-title" style="margin:10px 4px 6px;">Dize Sabitleri (${filtered.length.toLocaleString('tr-TR')})</div>`;
       html += filtered.slice(0, 500).map((s) => `
         <div class="list-item" data-jump="${s.line}">
           <div class="list-item-main">
@@ -403,7 +492,7 @@
   function renderDiff(oldText, newText) {
     const esc = Analyzer.escapeHtml;
     const diff = Analyzer.computeLineDiff(oldText, newText);
-    const maxRender = 1200;
+    const maxRender = 900;
     const slice = diff.slice(0, maxRender);
 
     let html = slice.map((d) => {
@@ -413,13 +502,13 @@
           <span class="diff-ln">${d.oldLine || ''}</span>
           <span class="diff-ln">${d.newLine || ''}</span>
           <span class="diff-sign">${sign}</span>
-          <span>${esc(d.text)}</span>
+          <span>${esc(d.text.length > 400 ? d.text.slice(0, 400) + ' …' : d.text)}</span>
         </div>
       `;
     }).join('');
 
     if (diff.length > maxRender) {
-      html += `<div class="empty-state">Performans için ilk ${maxRender} fark satırı gösteriliyor (toplam ${diff.length} satır).</div>`;
+      html += `<div class="empty-state">Performans için ilk ${maxRender} fark satırı gösteriliyor (toplam ${diff.length.toLocaleString('tr-TR')} satır).</div>`;
     }
     el.diffContainer.innerHTML = html;
   }
@@ -452,25 +541,11 @@
     updateInputGutter();
     if (!el.optAutoRun.checked) return;
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(processCode, 180);
-  }
-
-  function downloadBlob(content, filename, mime) {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    debounceTimer = setTimeout(processCode, el.inputCode.value.length > 50000 ? 450 : 180);
   }
 
   el.inputCode.addEventListener('input', scheduleProcess);
-  el.inputCode.addEventListener('scroll', () => {
-    el.inputGutter.scrollTop = el.inputCode.scrollTop;
-  });
+  el.inputCode.addEventListener('scroll', () => { el.inputGutter.scrollTop = el.inputCode.scrollTop; });
 
   el.inputCode.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -486,17 +561,20 @@
   });
 
   [
-    el.optDecodeStrings, el.optDecodeStringChar, el.optNormalizeNumbers,
-    el.optSimplifyIndex, el.optRemoveSemicolons, el.optFoldConstants,
-    el.optRenameLocals, el.optIndent, el.optComments,
+    el.optDecodeStrings, el.optDecodeStringChar, el.optNormalizeStringCalls,
+    el.optNormalizeNumbers, el.optSimplifyIndex, el.optRemoveSemicolons,
+    el.optFoldConstants, el.optRenameLocals, el.optIndent, el.optComments,
     el.optTableThreshold, el.optBlankLines
   ].forEach((ctrl) => ctrl.addEventListener('change', processCode));
 
-  el.fileInput.addEventListener('change', (e) => {
-    if (e.target.files && e.target.files[0]) {
-      loadFile(e.target.files[0]);
-      e.target.value = '';
-    }
+  [el.fileInput, el.fileInputInline].forEach((inp) => {
+    if (!inp) return;
+    inp.addEventListener('change', (e) => {
+      if (e.target.files && e.target.files[0]) {
+        loadFile(e.target.files[0]);
+        e.target.value = '';
+      }
+    });
   });
 
   el.sampleSelect.addEventListener('change', () => {
@@ -571,9 +649,8 @@
   });
 
   el.outputSearch.addEventListener('input', renderOutputCode);
-  el.stringFilter.addEventListener('input', () => {
-    if (state.analysis) renderStrings(state.analysis);
-  });
+  el.moduleFilter.addEventListener('input', () => { if (state.analysis) renderModules(state.analysis); });
+  el.stringFilter.addEventListener('input', () => { if (state.analysis) renderStrings(state.analysis); });
 
   let dragDepth = 0;
   window.addEventListener('dragenter', (e) => {
