@@ -38,6 +38,7 @@
       <select id="sampleSelect" class="select-control" aria-label="Örnek kod yükle">
         <option value="">✨ Örnek Yükle...</option>
         <option value="obfuscated">Gizlenmiş &amp; Tek Satır Luau</option>
+        <option value="mathObfTable">Aritmetik Gizlenmiş Tablo (Luraph / MoonSec)</option>
         <option value="typedRoblox">Modern Tip Açıklamalı Roblox Luau</option>
         <option value="stateMachine">Sıkıştırılmış Durum Makinesi</option>
       </select>
@@ -122,10 +123,10 @@
         </div>
 
         <label class="toggle-item">
-          <input type="checkbox" id="optFoldConstants" />
+          <input type="checkbox" id="optFoldConstants" checked />
           <div class="toggle-body">
-            <strong>Sabit İfade Katlama</strong>
-            <small>(10 + 5), ("a" .. "b"), (not false) gibi saf sabit parantezleri hesaplar.</small>
+            <strong>Sabit Aritmetik &amp; İfade Katlama</strong>
+            <small>-907816 - (-907845), 1615920703 % 10845105, 906428 + -906412 gibi saf sabit işlemleri Lua önceliğiyle hesaplar.</small>
           </div>
         </label>
 
