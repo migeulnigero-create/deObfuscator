@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="tr" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Luau Studio — Güvenli Okunabilirlik &amp; Statik Deobfuscator</title>
+  <meta name="description" content="Luau ve Roblox betiklerini kodu bozmadan okunabilir hale getiren, gizleme analizi, blok ağacı ve bütünlük doğrulaması yapan gelişmiş tarayıcı aracı." />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <!-- Sürükle-Bırak Katmanı -->
+  <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-card">
+      <div class="drop-icon">📂</div>
+      <h2>Luau Dosyasını Buraya Bırak</h2>
+      <p>.luau, .lua veya .txt dosyaları desteklenir — tamamen tarayıcında, çevrimdışı işlenir.</p>
+    </div>
+  </div>
+
+  <!-- Üst Çubuk -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">LU</div>
+      <div class="brand-text">
+        <h1>Luau Studio</h1>
+        <span>Güvenli Okunabilirlik &amp; Statik Analiz</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <label class="btn btn-secondary file-btn" title="Bilgisayardan .luau veya .lua dosyası yükle">
+        <span>📁 Dosya Yükle</span>
+        <input id="fileInput" type="file" accept=".luau,.lua,.txt" hidden />
+      </label>
+
+      <select id="sampleSelect" class="select-control" aria-label="Örnek kod yükle">
+        <option value="">✨ Örnek Yükle...</option>
+        <option value="obfuscated">Gizlenmiş &amp; Tek Satır Luau</option>
+        <option value="typedRoblox">Modern Tip Açıklamalı Roblox Luau</option>
+        <option value="stateMachine">Sıkıştırılmış Durum Makinesi</option>
+      </select>
+
+      <button id="toggleSidebarBtn" class="btn btn-secondary" type="button" title="Ayar panelini aç/kapat">
+        ⚙️ Ayarlar
+      </button>
+
+      <button id="themeToggleBtn" class="btn btn-secondary" type="button" title="Açık / Koyu tema değiştir">
+        🌙 Tema
+      </button>
+
+      <button id="runBtn" class="btn btn-primary" type="button" title="Kodu okunabilir hale getir (Ctrl+Enter)">
+        ▶ Okunabilir Yap
+      </button>
+    </div>
+  </header>
+
+  <!-- Ana Çalışma Alanı -->
+  <div class="workspace">
+    <!-- Sol Ayarlar ve Pass Pipeline Paneli -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-section">
+        <div class="section-title">
+          <span>Güvenli Dönüşüm Pass'leri</span>
+          <span class="badge badge-safe">Bozmaz</span>
+        </div>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="optDecodeStrings" checked />
+          <div class="toggle-body">
+            <strong>String Escape Çöz</strong>
+            <small>\104\101 ve \x68 kaçışlarını okunabilir ASCII metne çevirir; ham binary byte'lara dokunmaz.</small>
+          </div>
+        </label>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="optDecodeStringChar" checked />
+          <div class="toggle-body">
+            <strong>string.char(...) Çöz</strong>
+            <small>string.char(72, 105) gibi sabit ASCII çağrılarını okunabilir dizeye çevirir.</small>
+          </div>
+        </label>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="optNormalizeNumbers" checked />
+          <div class="toggle-body">
+            <strong>Sayıları Normalleştir</strong>
+            <small>0x2A, 0b101010 gibi hex/ikili tam sayıları ondalık karşılığına dönüştürür.</small>
+          </div>
+        </label>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="optSimplifyIndex" checked />
+          <div class="toggle-body">
+            <strong>Tablo İndekslerini Sadeleştir</strong>
+            <small>obj["Method"] → obj.Method ve { ["a"] = 1 } → { a = 1 } yapar.</small>
+          </div>
+        </label>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="optRemoveSemicolons" checked />
+          <div class="toggle-body">
+            <strong>Gereksiz ; Temizle</strong>
+            <small>Fazla noktalı virgülleri kaldırır; belirsiz "(" çağrılarında otomatik korur.</small>
+          </div>
+        </label>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-title">
+          <span>İsteğe Bağlı Deobfuscation</span>
+          <span class="badge badge-opt">İsteğe Bağlı</span>
+        </div>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="optFoldConstants" />
+          <div class="toggle-body">
+            <strong>Sabit İfade Katlama</strong>
+            <small>(10 + 5), ("a" .. "b"), (not false) gibi saf sabit parantezleri hesaplar.</small>
+          </div>
+        </label>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="optRenameLocals" />
+          <div class="toggle-body">
+            <strong>Gizli Yerel İsimleri Düzenle</strong>
+            <small>lIlIl1I1, _0x4f2a, L_1_ gibi yerel değişkenleri kapsam güvenli biçimde localVar_N yapar.</small>
+          </div>
+        </label>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-title">
+          <span>Biçimlendirme Ayarları</span>
+        </div>
+
+        <div class="field-row">
+          <label for="optIndent">Girinti</label>
+          <select id="optIndent" class="select-control small">
+            <option value="spaces-4" selected>4 Boşluk</option>
+            <option value="spaces-2">2 Boşluk</option>
+            <option value="tabs-1">Tab (\t)</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <label for="optComments">Yorumlar</label>
+          <select id="optComments" class="select-control small">
+            <option value="keep" selected>Hepsini Koru</option>
+            <option value="clean-empty">Boşları Temizle</option>
+            <option value="strip">Yorumları Kaldır (Direktif Hariç)</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <label for="optTableThreshold">Tablo Açma Eşiği</label>
+          <select id="optTableThreshold" class="select-control small">
+            <option value="2">Agresif (2+ öğe)</option>
+            <option value="4" selected>Dengeli (4+ öğe)</option>
+            <option value="8">Kompakt (8+ öğe)</option>
+          </select>
+        </div>
+
+        <label class="toggle-item compact">
+          <input type="checkbox" id="optBlankLines" checked />
+          <div class="toggle-body">
+            <strong>Fonksiyonlar Arası Boş Satır</strong>
+          </div>
+        </label>
+
+        <label class="toggle-item compact">
+          <input type="checkbox" id="optAutoRun" checked />
+          <div class="toggle-body">
+            <strong>Canlı Otomatik Biçimlendir</strong>
+          </div>
+        </label>
+      </div>
+    </aside>
+
+    <!-- Orta Bölünmüş Editör ve Çıktı Merkezi -->
+    <main class="split-main">
+      <!-- Sol: Girdi Paneli -->
+      <section class="pane input-pane">
+        <div class="pane-header">
+          <div class="pane-title">
+            <span class="dot dot-input"></span>
+            <span>Girdi Kodu</span>
+            <span id="inputFileName" class="file-pill">adsiz.luau</span>
+          </div>
+          <div class="pane-tools">
+            <span id="inputStats" class="meta-text">0 satır · 0 karakter</span>
+            <button id="pasteBtn" class="btn-icon" type="button" title="Panodan yapıştır">📋 Yapıştır</button>
+            <button id="clearBtn" class="btn-icon" type="button" title="Temizle">🗑️ Temizle</button>
+          </div>
+        </div>
+        <div class="editor-wrap">
+          <div id="inputGutter" class="gutter" aria-hidden="true">1</div>
+          <textarea
+            id="inputCode"
+            class="code-textarea"
+            spellcheck="false"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            placeholder="Luau kodunu buraya yapıştır veya bir .luau / .lua dosyasını ekrana sürükleyip bırak..."
+          ></textarea>
+        </div>
+      </section>
+
+      <!-- Sağ: Çıktı ve Analiz Paneli -->
+      <section class="pane output-pane">
+        <div class="pane-header tabs-header">
+          <div class="tabs" role="tablist">
+            <button class="tab active" data-tab="code" role="tab" aria-selected="true">Okunabilir Kod</button>
+            <button class="tab" data-tab="report" role="tab" aria-selected="false">Analiz &amp; Rapor</button>
+            <button class="tab" data-tab="outline" role="tab" aria-selected="false">Kod Haritası <span id="outlineCount" class="tab-badge">0</span></button>
+            <button class="tab" data-tab="tree" role="tab" aria-selected="false">Blok Ağacı</button>
+            <button class="tab" data-tab="strings" role="tab" aria-selected="false">String &amp; API <span id="stringsCount" class="tab-badge">0</span></button>
+            <button class="tab" data-tab="diff" role="tab" aria-selected="false">Fark (Diff)</button>
+          </div>
+
+          <div class="pane-tools">
+            <button id="wrapToggleBtn" class="btn-icon" type="button" title="Satır kaydırmayı aç/kapat">↩️ Kaydır</button>
+            <button id="copyBtn" class="btn-icon" type="button" title="Okunabilir kodu kopyala">📄 Kopyala</button>
+            <button id="downloadBtn" class="btn-icon btn-accent" type="button" title=".luau olarak indir">⬇️ İndir</button>
+          </div>
+        </div>
+
+        <!-- Sekme 1: Okunabilir Kod -->
+        <div id="tab-code" class="tab-panel active">
+          <div class="code-searchbar">
+            <input id="outputSearch" type="search" placeholder="Çıktı içinde ara... (örn: GetService, WalkSpeed)" />
+            <span id="searchMatchCount" class="meta-text"></span>
+          </div>
+          <div id="outputCodeView" class="code-viewer" tabindex="0"></div>
+        </div>
+
+        <!-- Sekme 2: Analiz & Gizleme Raporu -->
+        <div id="tab-report" class="tab-panel scrollable">
+          <div class="code-searchbar" style="justify-content: space-between;">
+            <span class="meta-text">Statik analiz, gizleme tespiti ve bütünlük denetimi</span>
+            <button id="exportReportBtn" class="btn-icon" type="button">📦 Raporu JSON İndir</button>
+          </div>
+          <div id="reportContainer" class="report-grid">
+            <div class="empty-state">Kod işlendiğinde detaylı gizleme ve bütünlük raporu burada görünür.</div>
+          </div>
+        </div>
+
+        <!-- Sekme 3: Kod Haritası (Outline + Değişken Eşleme) -->
+        <div id="tab-outline" class="tab-panel scrollable">
+          <div id="outlineContainer" class="list-panel">
+            <div class="empty-state">Henüz fonksiyon veya tip tanımı bulunamadı.</div>
+          </div>
+        </div>
+
+        <!-- Sekme 4: Blok Ağacı -->
+        <div id="tab-tree" class="tab-panel scrollable">
+          <div id="treeContainer" class="list-panel">
+            <div class="empty-state">Kontrol akışı ve iç içe blok hiyerarşisi burada görünür.</div>
+          </div>
+        </div>
+
+        <!-- Sekme 5: String & API Listesi -->
+        <div id="tab-strings" class="tab-panel scrollable">
+          <div class="code-searchbar">
+            <input id="stringFilter" type="search" placeholder="String veya servis filtrele..." />
+          </div>
+          <div id="stringsContainer" class="list-panel">
+            <div class="empty-state">Henüz dize sabiti bulunamadı.</div>
+          </div>
+        </div>
+
+        <!-- Sekme 6: Diff -->
+        <div id="tab-diff" class="tab-panel scrollable">
+          <div id="diffContainer" class="diff-view">
+            <div class="empty-state">Orijinal ve okunabilir kod arasındaki farklar burada listelenir.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Alt Durum Çubuğu -->
+  <footer class="statusbar">
+    <div class="status-left">
+      <span id="integrityBadge" class="status-pill status-idle">⏳ Hazır</span>
+      <span id="statusSummary" class="meta-text">Bir Luau dosyası yükleyin veya örnek seçin.</span>
+    </div>
+    <div class="status-right">
+      <span id="perfMetric" class="meta-text">0 ms</span>
+      <span class="meta-text">· %100 Tarayıcı İçi (Sunucuya Gönderilmez)</span>
+    </div>
+  </footer>
+
+  <!-- Toast Bildirimi -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="js/luau-lexer.js"></script>
+  <script src="js/luau-passes.js"></script>
+  <script src="js/luau-formatter.js"></script>
+  <script src="js/luau-analyzer.js"></script>
+  <script src="js/luau-samples.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
