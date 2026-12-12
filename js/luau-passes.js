@@ -55,8 +55,6 @@
 
   /**
    * PASS 1 (Güvenli): String Escape Çözücü
-   * \104\101\108\108\111 veya \x68\x65\x6c\x6c\x6f gibi gizlenmiş ASCII kaçış dizilerini
-   * okunabilir metne çevirir. Ham binary byte'lara (>=128) veya kontrol karakterlerine dokunmaz.
    */
   function decodeSafeStringEscapes(raw) {
     if (!raw || raw.length < 2) return { value: raw, changed: false };
@@ -160,8 +158,6 @@
 
   /**
    * PASS 2 (Güvenli): string.char(...) Sabit Çözücü
-   * string.char(72, 101, 108, 108, 111) -> "Hello"
-   * Yalnızca tüm argümanlar güvenli yazdırılabilir ASCII / \n / \r / \t tamsayı sabitleriyse dönüştürür.
    */
   function passDecodeStringChar(tokens, stats) {
     let count = 0;
@@ -180,7 +176,6 @@
           iChar !== -1 && tokens[iChar].type === 'identifier' && tokens[iChar].value === 'char' &&
           iOpen !== -1 && tokens[iOpen].value === '('
         ) {
-          // Argümanları tara: number , number , ... )
           let k = nextSigIdx(tokens, iOpen);
           const chars = [];
           let valid = true;
@@ -209,7 +204,6 @@
             k = nextSigIdx(tokens, k);
           }
 
-          // Öncesinde `.` veya `:` yoksa (örn: myObj.string.char değilse)
           const pIdx = prevSigIdx(tokens, i);
           const prevTok = pIdx !== -1 ? tokens[pIdx] : null;
           const isMember = prevTok && (prevTok.value === '.' || prevTok.value === ':');
@@ -238,7 +232,42 @@
   }
 
   /**
-   * PASS 3 (Güvenli): Sayısal Sabit Normalleştirme
+   * PASS 3 (Güvenli): Parantezsiz String Çağrılarını Normalleştirme
+   * game:GetService'Players' -> game:GetService('Players')
+   * str:find'%.' -> str:find('%.')
+   * Lua/Luau sözdiziminde %100 anlamsal olarak özdeştir.
+   */
+  function passNormalizeStringCalls(tokens, stats) {
+    let count = 0;
+    const out = [];
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.type === 'string' && (tok.subtype === 'single' || tok.subtype === 'double')) {
+        const pIdx = prevSigIdx(tokens, i);
+        const prev = pIdx !== -1 ? tokens[pIdx] : null;
+        // Önceki anlamlı token bir tanımlayıcı, `)` veya `]` ise bu bir parantezsiz çağrıdır: fn "arg"
+        if (
+          prev &&
+          (prev.type === 'identifier' ||
+            (prev.type === 'operator' && (prev.value === ')' || prev.value === ']')))
+        ) {
+          out.push({ type: 'operator', value: '(', line: tok.line, col: tok.col });
+          out.push(tok);
+          out.push({ type: 'operator', value: ')', line: tok.line, col: tok.col });
+          count++;
+          continue;
+        }
+      }
+      out.push(tok);
+    }
+
+    stats.stringCallsNormalized = count;
+    return out;
+  }
+
+  /**
+   * PASS 4 (Güvenli): Sayısal Sabit Normalleştirme
    */
   function passNormalizeNumbers(tokens, stats) {
     let count = 0;
@@ -270,7 +299,7 @@
   }
 
   /**
-   * PASS 4 (Güvenli): Tablo İndeks Sözdizimi Sadeleştirme
+   * PASS 5 (Güvenli): Tablo İndeks Sözdizimi Sadeleştirme
    */
   function extractSimpleIdentFromString(strToken) {
     if (!strToken || strToken.type !== 'string') return null;
@@ -353,7 +382,7 @@
   }
 
   /**
-   * PASS 5 (Güvenli): Gereksiz Noktalı Virgül Temizleyici
+   * PASS 6 (Güvenli): Gereksiz Noktalı Virgül Temizleyici
    */
   function passRemoveRedundantSemicolons(tokens, stats) {
     let count = 0;
@@ -391,7 +420,7 @@
   }
 
   /**
-   * PASS 6 (Güvenli): Yorum Politikası
+   * PASS 7 (Güvenli): Yorum Politikası
    */
   function passFilterComments(tokens, mode, stats) {
     if (mode === 'keep') {
@@ -422,7 +451,7 @@
   }
 
   /**
-   * PASS 7 (İsteğe Bağlı): Kanıtlanabilir Güvenli Sabit İfade Katlama
+   * PASS 8 (İsteğe Bağlı): Kanıtlanabilir Güvenli Sabit İfade Katlama
    */
   function passFoldConstants(tokens, stats) {
     let totalFolded = 0;
@@ -531,7 +560,7 @@
   }
 
   /**
-   * PASS 8 (İsteğe Bağlı): Gizlenmiş Yerel Değişkenleri Yeniden Adlandırma
+   * PASS 9 (İsteğe Bağlı): Gizlenmiş Yerel Değişkenleri Yeniden Adlandırma
    */
   function isObfuscatedName(name) {
     if (!name || name.length < 2) return false;
@@ -583,6 +612,7 @@
     const out = tokens.map((t) => Object.assign({}, t));
     let renamedCount = 0;
     const blockStack = [];
+    let activeIfExpr = 0;
 
     for (let s = 0; s < sigIdx.length; s++) {
       const idx = sigIdx[s];
@@ -625,23 +655,27 @@
           pushScope();
           continue;
         }
-        if (tok.value === 'then') {
-          if (blockStack[blockStack.length - 1] === 'if-stmt') pushScope();
-          continue;
-        }
         if (tok.value === 'if') {
           const isExprIf = prev && (
             prev.value === '=' || prev.value === '(' || prev.value === ',' ||
             prev.value === 'return' || prev.value === '{' || prev.value === '[' ||
             prev.value === 'and' || prev.value === 'or' || prev.value === 'not' ||
-            prev.value === 'then' || prev.value === 'else' || prev.value === '..' ||
-            prev.value === '+' || prev.value === '-' || prev.value === '*' || prev.value === '/'
+            prev.value === '..' || prev.value === '+' || prev.value === '-' ||
+            prev.value === '*' || prev.value === '/' ||
+            (activeIfExpr > 0 && (prev.value === 'then' || prev.value === 'else'))
           );
-          if (!isExprIf) blockStack.push('if-stmt');
+          if (isExprIf) activeIfExpr++;
+          else blockStack.push('if-stmt');
+          continue;
+        }
+        if (tok.value === 'then') {
+          if (activeIfExpr === 0 && blockStack[blockStack.length - 1] === 'if-stmt') pushScope();
           continue;
         }
         if (tok.value === 'elseif' || tok.value === 'else') {
-          if (blockStack[blockStack.length - 1] === 'if-stmt') {
+          if (activeIfExpr > 0) {
+            if (tok.value === 'else') activeIfExpr--;
+          } else if (blockStack[blockStack.length - 1] === 'if-stmt') {
             popScope();
             if (tok.value === 'else') pushScope();
           }
@@ -727,6 +761,7 @@
     const opts = Object.assign({
       decodeStrings: true,
       decodeStringChar: true,
+      normalizeStringCalls: true,
       normalizeNumbers: true,
       simplifyIndex: true,
       removeRedundantSemicolons: true,
@@ -738,6 +773,7 @@
     const stats = {
       stringsDecoded: 0,
       stringCharDecoded: 0,
+      stringCallsNormalized: 0,
       numbersNormalized: 0,
       indexesSimplified: 0,
       semicolonsRemoved: 0,
@@ -750,6 +786,7 @@
     let current = tokens;
     if (opts.decodeStrings) current = passDecodeStrings(current, stats);
     if (opts.decodeStringChar) current = passDecodeStringChar(current, stats);
+    if (opts.normalizeStringCalls) current = passNormalizeStringCalls(current, stats);
     if (opts.normalizeNumbers) current = passNormalizeNumbers(current, stats);
     if (opts.simplifyIndex) current = passSimplifyIndex(current, stats);
     if (opts.removeRedundantSemicolons) current = passRemoveRedundantSemicolons(current, stats);
